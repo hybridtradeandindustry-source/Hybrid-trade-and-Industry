@@ -151,6 +151,7 @@ export default function ProductionPage() {
   const [deleteCount, setDeleteCount] = useState<ProductionCount | null>(null);
   const [countForm, setCountForm] = useState<CountFormState>(emptyCountForm(defaultFactoryId));
   const [batchDialogOpen, setBatchDialogOpen] = useState(false);
+  const [editingBatch, setEditingBatch] = useState<ProductionBatch | null>(null);
   const [batchForm, setBatchForm] = useState({
     block_size_cm: 20 as BlockSizeCm,
     expected_waste_rate: "3",
@@ -345,6 +346,34 @@ export default function ProductionPage() {
       expected_waste_rate: String(Math.round(pred.historicalWasteRate * 100 * 10) / 10),
       name: "",
     });
+    setEditingBatch(null);
+    setBatchDialogOpen(true);
+  };
+
+  // Block type stays editable even with daily logs / once finished (logs + stock are
+  // recalculated server-side); it's only locked when blocks were already sold as the old size.
+  const editingBatchHasSales =
+    !!editingBatch && (batchProduction[editingBatch.id]?.sold ?? 0) > 0;
+  const editingBatchHasProduction =
+    !!editingBatch && (batchProduction[editingBatch.id]?.produced ?? 0) > 0;
+  const editingBatchTypeChanged =
+    !!editingBatch &&
+    (parseBlockSizeCm(editingBatch.block_size_cm) ?? 20) !== batchForm.block_size_cm;
+
+  const openEditBatch = (batch: ProductionBatch) => {
+    if (!canVerify) {
+      toast.error("You don't have permission to edit batches");
+      return;
+    }
+    setEditingBatch(batch);
+    setBatchForm({
+      block_size_cm: parseBlockSizeCm(batch.block_size_cm) ?? 20,
+      expected_waste_rate:
+        batch.expected_waste_rate != null
+          ? String(Math.round(Number(batch.expected_waste_rate) * 100 * 10) / 10)
+          : "3",
+      name: batch.name ?? "",
+    });
     setBatchDialogOpen(true);
   };
 
@@ -352,6 +381,31 @@ export default function ProductionPage() {
     const wasteRatePercent = Number(batchForm.expected_waste_rate);
     if (isNaN(wasteRatePercent) || wasteRatePercent < 0 || wasteRatePercent > 100) {
       toast.error("Enter a valid expected waste percentage between 0 and 100");
+      return;
+    }
+    if (editingBatch) {
+      mutate.mutate(
+        {
+          action: "edit_batch",
+          id: editingBatch.id,
+          name: batchForm.name.trim() || null,
+          block_size_cm: batchForm.block_size_cm,
+          expected_waste_rate: wasteRatePercent / 100,
+        },
+        {
+          onSuccess: () => {
+            toast.success(
+              editingBatchTypeChanged
+                ? "Batch updated — daily logs and inventory recalculated"
+                : "Batch updated"
+            );
+            setBatchDialogOpen(false);
+            setEditingBatch(null);
+          },
+          onError: (err) =>
+            toast.error(err instanceof Error ? err.message : "Failed to update batch"),
+        }
+      );
       return;
     }
     mutate.mutate(
@@ -1079,6 +1133,7 @@ export default function ProductionPage() {
                     canCreate || canVerify ? (
                       <div onClick={(e) => e.stopPropagation()}>
                         <RowActions
+                          onEdit={canVerify ? () => openEditBatch(row) : undefined}
                           onDelete={canVerify ? () => setDeleteBatch(row) : undefined}
                           extraActions={[
                             ...(row.status !== "completed"
@@ -1260,10 +1315,17 @@ export default function ProductionPage() {
 
       <EntityFormDialog
         open={batchDialogOpen}
-        onOpenChange={setBatchDialogOpen}
-        title="New Production Batch"
-        description="Cement and poliche are deducted from stock as daily production is logged, based on what's actually used each day."
-        submitLabel="Create Batch"
+        onOpenChange={(open) => {
+          setBatchDialogOpen(open);
+          if (!open) setEditingBatch(null);
+        }}
+        title={editingBatch ? `Edit Batch ${editingBatch.batch_number}` : "New Production Batch"}
+        description={
+          editingBatch
+            ? "Update this batch's name, block type, and expected waste."
+            : "Cement and poliche are deducted from stock as daily production is logged, based on what's actually used each day."
+        }
+        submitLabel={editingBatch ? "Save Changes" : "Create Batch"}
         isSubmitting={mutate.isPending}
         onSubmit={submitBatch}
       >
@@ -1281,6 +1343,7 @@ export default function ProductionPage() {
             <Label>Block Type</Label>
             <Select
               value={String(batchForm.block_size_cm)}
+              disabled={editingBatchHasSales}
               onValueChange={(v) => {
                 const size = Number(v) as BlockSizeCm;
                 const pred = predictBatchProduction({
@@ -1315,6 +1378,19 @@ export default function ProductionPage() {
                 )}
               </SelectContent>
             </Select>
+            {editingBatchHasSales && (
+              <p className="text-[10px] text-muted-foreground">
+                Block type is locked because blocks from this batch have already been sold as the
+                current size.
+              </p>
+            )}
+            {!editingBatchHasSales && editingBatchTypeChanged && editingBatchHasProduction && (
+              <p className="text-[10px] text-amber-600 dark:text-amber-400">
+                All daily logs of this batch will be recalculated as {batchForm.block_size_cm}cm
+                blocks, and its finished-goods stock will move from{" "}
+                {editingBatch?.block_size_cm}cm to {batchForm.block_size_cm}cm.
+              </p>
+            )}
           </div>
           <div className="space-y-2">
             <Label htmlFor="expected-waste-rate">Expected Target Waste (%)</Label>

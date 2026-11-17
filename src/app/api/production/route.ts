@@ -6,6 +6,7 @@ import {
   deleteProductionBatchRecord,
   insertProductionCount,
   updateProductionBatchStatus,
+  updateProductionBatchDetails,
   updateProductionCountRecord,
   deleteProductionCountRecord,
 } from "@/lib/services/production";
@@ -58,6 +59,23 @@ export async function POST(request: NextRequest) {
       const auth = await requireApiUser("production", "verify");
       if ("error" in auth) return auth.error;
       const result = await updateProductionBatchStatus(body.id, body.status, auth.user);
+      return jsonOk(result);
+    }
+
+    if (action === "edit_batch") {
+      const auth = await requireApiUser("production", "verify");
+      if ("error" in auth) return auth.error;
+      if (!body.id) return jsonError("Batch id is required");
+      const result = await updateProductionBatchDetails(
+        body.id,
+        {
+          name: body.name !== undefined ? body.name : undefined,
+          block_size_cm: body.block_size_cm != null ? Number(body.block_size_cm) : undefined,
+          expected_waste_rate:
+            body.expected_waste_rate != null ? Number(body.expected_waste_rate) : undefined,
+        },
+        auth.user
+      );
       return jsonOk(result);
     }
 

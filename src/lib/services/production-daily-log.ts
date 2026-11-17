@@ -427,6 +427,101 @@ export async function upsertDailyLog(
   return log;
 }
 
+/**
+ * Called after a batch's block type changes. Every daily log of the batch is re-derived for
+ * the new size — plates stay as recorded, pieces/targets/standard materials/waste are
+ * recomputed from the new size's yield — then its material consumption and the batch's
+ * finished-goods posting are re-synced, so stock moves from the old size's item to the new.
+ *
+ * Poliche used is auto-filled from the standard formula when logging, so a log whose poliche
+ * matched the old standard is moved to the new standard; a manually-entered value is kept.
+ * Cement used is a real measured number and is never changed.
+ */
+export async function recalculateBatchDailyLogs(
+  batch: ProductionBatch,
+  userId: string
+): Promise<number> {
+  const supabase = await createClient();
+  const blockSize = parseBlockSizeCm(batch.block_size_cm) ?? 20;
+  const spec = BLOCK_YIELDS[blockSize];
+
+  const [{ data: logRows, error }, settings, unitCosts] = await Promise.all([
+    supabase.from("production_daily_logs").select("*").eq("batch_id", batch.id),
+    getProductionSettings(batch.organization_id),
+    resolveMaterialUnitCosts(supabase),
+  ]);
+  if (error) throw new Error(error.message);
+  const logs = (logRows ?? []) as ProductionDailyLog[];
+
+  // Check the new total against what's been sold before touching anything.
+  const newTotal = logs.reduce(
+    (sum, l) => sum + (l.actual_plates != null ? Number(l.actual_plates) * spec.blocksPerPlate : 0),
+    0
+  );
+  await assertBatchProductionNotOversold(batch.id, batch.organization_id, newTotal);
+
+  for (const log of logs) {
+    const actualPlates = log.actual_plates != null ? Number(log.actual_plates) : null;
+    const calculatedPieces = actualPlates != null ? actualPlates * spec.blocksPerPlate : null;
+    const targetPieces = Number(log.target_plates ?? 0) * spec.blocksPerPlate;
+
+    const standard = calculateMaterialConsumption(
+      blockSize,
+      calculatedPieces ?? 0,
+      BLOCK_YIELDS,
+      settings.cement_kg_per_bag
+    );
+
+    const oldPoliche = log.poliche_loads_used != null ? Number(log.poliche_loads_used) : null;
+    const policheWasAutoFilled =
+      oldPoliche != null &&
+      Math.abs(oldPoliche - Number(log.standard_poliche_loads ?? 0)) < 0.0001;
+    const policheLoadsUsed = policheWasAutoFilled ? standard.policheLoads : oldPoliche;
+    const cementBagsUsed = log.cement_bags_used != null ? Number(log.cement_bags_used) : null;
+
+    const cementWaste =
+      cementBagsUsed != null && calculatedPieces != null
+        ? Math.max(0, cementBagsUsed - standard.cementBags)
+        : 0;
+    const policheWaste =
+      policheLoadsUsed != null && calculatedPieces != null
+        ? roundPolicheLoads(Math.max(0, policheLoadsUsed - standard.policheLoads))
+        : 0;
+    const wasteCost = cementWaste * unitCosts.cement + policheWaste * unitCosts.poliche;
+
+    const { data: updated, error: updateError } = await supabase
+      .from("production_daily_logs")
+      .update({
+        calculated_pieces: calculatedPieces,
+        target_pieces: targetPieces,
+        poliche_loads_used: policheLoadsUsed,
+        standard_cement_bags: calculatedPieces != null ? standard.cementBags : log.standard_cement_bags,
+        standard_poliche_loads:
+          calculatedPieces != null ? standard.policheLoads : log.standard_poliche_loads,
+        cement_waste_bags: cementWaste,
+        poliche_waste_loads: policheWaste,
+        waste_cost: wasteCost,
+      })
+      .eq("id", log.id)
+      .select("*")
+      .single();
+    if (updateError) throw new Error(updateError.message);
+
+    await syncDailyLogMaterialConsumption(
+      supabase,
+      updated as ProductionDailyLog,
+      batch.batch_number,
+      unitCosts,
+      userId
+    );
+  }
+
+  // Deletes the old size's finished-goods movement and posts the total to the new size's item.
+  await syncBatchFinishedGoodsFromDailyLogs(supabase, batch, userId);
+
+  return logs.length;
+}
+
 export async function listDailyLogsForBatch(
   batchId: string,
   orgId: string

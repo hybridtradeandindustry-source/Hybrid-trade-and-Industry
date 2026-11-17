@@ -348,6 +348,116 @@ export async function updateProductionBatchStatus(
   return batch;
 }
 
+/**
+ * Edit a batch's details (name, block type, expected waste) — allowed at any status,
+ * including completed batches.
+ *
+ * Changing block type re-derives every daily log of the batch for the new size and moves its
+ * finished-goods stock from the old size's item to the new one. The one exception is a batch
+ * that has already sold blocks: those orders were fulfilled from the old size's stock, so the
+ * type can't be changed underneath them.
+ */
+export async function updateProductionBatchDetails(
+  id: string,
+  input: {
+    name?: string | null;
+    block_size_cm?: number;
+    expected_waste_rate?: number;
+  },
+  user: ApiUser
+): Promise<ProductionBatch> {
+  const supabase = await createClient();
+
+  const { data: existingRow, error: fetchError } = await supabase
+    .from("production_batches")
+    .select("*")
+    .eq("id", id)
+    .eq("organization_id", user.organization_id)
+    .single();
+  if (fetchError || !existingRow) throw new Error("Batch not found");
+  const existing = existingRow as ProductionBatch;
+
+  const { parseBlockSizeCm, finishedGoodsSku, predictProductionOutcome, DEFAULT_BATCH_PLANNED_QTY } =
+    await import("@/lib/block-factory/yields");
+
+  const patch: Record<string, unknown> = {};
+
+  if (input.name !== undefined) {
+    patch.name = input.name?.trim() || null;
+  }
+
+  if (input.block_size_cm !== undefined) {
+    const newSize = parseBlockSizeCm(input.block_size_cm);
+    if (!newSize) throw new Error("Invalid block type");
+
+    if (newSize !== parseBlockSizeCm(existing.block_size_cm)) {
+      const { count: saleCount } = await supabase
+        .from("batch_sale_allocations")
+        .select("id", { count: "exact", head: true })
+        .eq("batch_id", id);
+      if ((saleCount ?? 0) > 0) {
+        throw new Error(
+          "Block type can't be changed — blocks from this batch have already been sold as the current size. Remove those order allocations first."
+        );
+      }
+
+      const { findItemBySku } = await import("@/lib/block-factory/supabase-sync");
+      const fgItem = await findItemBySku(supabase, FACTORY_IDS.block, finishedGoodsSku(newSize));
+      if (!fgItem) {
+        throw new Error(`No finished goods item exists in inventory for ${newSize}cm blocks`);
+      }
+
+      patch.block_size_cm = newSize;
+    }
+  }
+
+  if (input.expected_waste_rate !== undefined) {
+    const rate = Number(input.expected_waste_rate);
+    if (!Number.isFinite(rate) || rate < 0 || rate > 1) {
+      throw new Error("Expected waste rate must be between 0% and 100%");
+    }
+    const planned = existing.planned_quantity ?? DEFAULT_BATCH_PLANNED_QTY;
+    patch.expected_waste_rate = rate;
+    patch.expected_waste_pieces = predictProductionOutcome(planned, rate).expectedWastePieces;
+  }
+
+  if (Object.keys(patch).length === 0) return existing;
+
+  const { data, error } = await supabase
+    .from("production_batches")
+    .update(patch)
+    .eq("id", id)
+    .eq("organization_id", user.organization_id)
+    .select("*")
+    .single();
+
+  if (error) throw new Error(error.message);
+  const updated = data as ProductionBatch;
+
+  if (patch.block_size_cm !== undefined) {
+    const { recalculateBatchDailyLogs } = await import("@/lib/services/production-daily-log");
+    try {
+      await recalculateBatchDailyLogs(updated, user.id);
+    } catch (err) {
+      // Put the old type back so the batch row never disagrees with its logs/stock.
+      await supabase
+        .from("production_batches")
+        .update({ block_size_cm: existing.block_size_cm })
+        .eq("id", id);
+      await recalculateBatchDailyLogs(existing, user.id).catch((e) =>
+        console.error("[production] failed to restore batch logs after type change:", e)
+      );
+      throw err;
+    }
+
+    void import("@/lib/services/production-intelligence")
+      .then((m) => m.refreshProductionIntelligence(user.organization_id, updated.factory_id))
+      .catch((err) => console.warn("[ai] post-edit intelligence refresh failed:", err));
+  }
+
+  return updated;
+}
+
 export async function deleteProductionBatchRecord(id: string, user: ApiUser): Promise<boolean> {
   const { clearBatchMaterialConsumption } = await import("@/lib/services/batch-inventory-sync");
   await clearBatchMaterialConsumption(id);

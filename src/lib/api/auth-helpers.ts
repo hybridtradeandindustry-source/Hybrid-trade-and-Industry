@@ -1,6 +1,7 @@
 import { cookies, headers } from "next/headers";
 import { createClient } from "@/lib/supabase/server";
 import { requireSupabase } from "@/lib/config";
+import { isTransientNetworkError } from "@/lib/supabase/resilient-fetch";
 import {
   buildPermissions,
   parseDemoApiUser,
@@ -49,7 +50,13 @@ async function getSupabaseApiUser(): Promise<ApiUser | null> {
   const supabase = await createClient();
   const {
     data: { user },
+    error: authError,
   } = await supabase.auth.getUser();
+  // supabase-js reports "couldn't reach the auth server" as a retryable error instead of
+  // throwing — surface it as a network failure, not as "logged out".
+  if (authError && (authError.name === "AuthRetryableFetchError" || authError.status === 0)) {
+    throw new SupabaseUnavailableError(authError);
+  }
   if (!user) return null;
 
   const { data: profile } = await supabase
@@ -89,16 +96,52 @@ async function getSupabaseApiUser(): Promise<ApiUser | null> {
   };
 }
 
+export class SupabaseUnavailableError extends Error {
+  constructor(cause?: unknown) {
+    super("Could not reach the database. Check your internet connection and try again.");
+    this.name = "SupabaseUnavailableError";
+    this.cause = cause;
+  }
+}
+
 export async function getApiUser(): Promise<ApiUser | null> {
   requireSupabase();
-  return getSupabaseApiUser();
+  try {
+    return await getSupabaseApiUser();
+  } catch (err) {
+    if (err instanceof SupabaseUnavailableError || isTransientNetworkError(err)) {
+      throw err instanceof SupabaseUnavailableError ? err : new SupabaseUnavailableError(err);
+    }
+    throw err;
+  }
+}
+
+/**
+ * Resolve the user, turning a network failure into a 503 response rather than a 401 —
+ * a dropped connection to Supabase shouldn't look like the user was logged out.
+ */
+async function resolveApiUser(): Promise<
+  { user: ApiUser | null } | { error: Response }
+> {
+  try {
+    return { user: await getApiUser() };
+  } catch (err) {
+    if (err instanceof SupabaseUnavailableError) {
+      console.warn("[auth] Supabase unreachable:", (err.cause as Error)?.message ?? err.cause);
+      const { jsonError } = await import("./response");
+      return { error: jsonError(err.message, 503) };
+    }
+    throw err;
+  }
 }
 
 export async function requireApiUser(
   resource?: string,
   action?: string
 ): Promise<{ user: ApiUser } | { error: Response }> {
-  const user = await getApiUser();
+  const resolved = await resolveApiUser();
+  if ("error" in resolved) return resolved;
+  const { user } = resolved;
   if (!user) {
     const { jsonUnauthorized } = await import("./response");
     return { error: jsonUnauthorized() };
@@ -116,7 +159,9 @@ function hasAnyPermission(user: ApiUser, checks: Array<[string, string]>): boole
 
 /** Catalog structure edits — admin.manage or inventory.configure */
 export async function requireCatalogManage(): Promise<{ user: ApiUser } | { error: Response }> {
-  const user = await getApiUser();
+  const resolved = await resolveApiUser();
+  if ("error" in resolved) return resolved;
+  const { user } = resolved;
   if (!user) {
     const { jsonUnauthorized } = await import("./response");
     return { error: jsonUnauthorized() };
@@ -130,7 +175,9 @@ export async function requireCatalogManage(): Promise<{ user: ApiUser } | { erro
 
 /** Catalog change approvals — admin.manage or inventory.approve_catalog */
 export async function requireCatalogApproval(): Promise<{ user: ApiUser } | { error: Response }> {
-  const user = await getApiUser();
+  const resolved = await resolveApiUser();
+  if ("error" in resolved) return resolved;
+  const { user } = resolved;
   if (!user) {
     const { jsonUnauthorized } = await import("./response");
     return { error: jsonUnauthorized() };
@@ -144,7 +191,9 @@ export async function requireCatalogApproval(): Promise<{ user: ApiUser } | { er
 
 /** Finance configuration edits (e.g. withholding tax rate) — admin.manage or finance.verify */
 export async function requireFinanceManage(): Promise<{ user: ApiUser } | { error: Response }> {
-  const user = await getApiUser();
+  const resolved = await resolveApiUser();
+  if ("error" in resolved) return resolved;
+  const { user } = resolved;
   if (!user) {
     const { jsonUnauthorized } = await import("./response");
     return { error: jsonUnauthorized() };

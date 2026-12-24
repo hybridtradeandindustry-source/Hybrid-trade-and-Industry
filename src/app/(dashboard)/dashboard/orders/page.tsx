@@ -63,6 +63,9 @@ import { useAppStore } from "@/stores/app-store";
 import { formatCurrency, formatDate } from "@/lib/utils";
 import { ORDER_STATUS_LABELS, RECYCLING_STAGE_LABELS } from "@/types";
 
+/** Select value for "no batch" — Radix Select can't use an empty string as an item value. */
+const NO_BATCH = "__none__";
+
 function batchLabel(batch: Pick<ProductionBatch, "batch_number" | "name">) {
   return batch.name ? `${batch.batch_number} — ${batch.name}` : batch.batch_number;
 }
@@ -259,6 +262,24 @@ export default function OrdersPage() {
   );
   const inventoryItems = (inventoryData?.items ?? []) as InventoryItem[];
 
+  /** The block finished-goods item for a size — the batch is optional, the size is not. */
+  const blockItemForSize = (sizeCm: string) => {
+    const size = parseBlockSizeCm(sizeCm) as BlockSizeCm | null;
+    return size
+      ? inventoryItems.find(
+          (i) => i.sku === finishedGoodsSku(size) && i.factory_id === FACTORY_IDS.block
+        )
+      : undefined;
+  };
+  const blockSizeForItem = (itemId: string) => {
+    const item = inventoryItems.find((i) => i.id === itemId);
+    if (!item) return "";
+    const opt = BLOCK_SIZE_OPTIONS.find(
+      (o) => finishedGoodsSku(o.value as BlockSizeCm) === item.sku
+    );
+    return opt ? String(opt.value) : "";
+  };
+
   const finishedGoodsForFactory = (factoryId: string) =>
     inventoryItems.filter(
       (item) =>
@@ -333,7 +354,11 @@ export default function OrdersPage() {
               return {
                 ...newLine(line.item_id ?? "", String(line.unit_price)),
                 batch_id: line.batch_id ?? "",
-                block_size_cm: batch?.block_size_cm ? String(batch.block_size_cm) : "",
+                block_size_cm: batch?.block_size_cm
+                  ? String(batch.block_size_cm)
+                  : order.factory_id === FACTORY_IDS.block
+                    ? blockSizeForItem(line.item_id ?? "")
+                    : "",
                 quantity: String(line.quantity),
               };
             })
@@ -495,7 +520,6 @@ export default function OrdersPage() {
         const label = `Line ${index + 1}`;
         if (form.factory_id === FACTORY_IDS.block) {
           if (!line.block_size_cm) return `${label}: select a block type`;
-          if (!line.batch_id) return `${label}: select a batch`;
           if (!line.item_id) return `${label}: ${missingFgSkuMessage(line.block_size_cm)}`;
         } else if (!line.item_id) {
           return `${label}: select a finished goods SKU`;
@@ -1387,10 +1411,12 @@ export default function OrdersPage() {
                       <Select
                         value={line.block_size_cm}
                         onValueChange={(v) => {
+                          const item = blockItemForSize(v);
+                          if (!item) toast.error(missingFgSkuMessage(v));
                           updateLine(line.key, {
                             block_size_cm: v,
                             batch_id: "",
-                            item_id: "",
+                            item_id: item?.id ?? "",
                           });
                         }}
                       >
@@ -1407,30 +1433,34 @@ export default function OrdersPage() {
                       </Select>
                     </div>
                     <div className="space-y-2">
-                      <Label>Batch</Label>
+                      <Label>
+                        Batch <span className="text-muted-foreground">(optional)</span>
+                      </Label>
                       <Select
-                        value={line.batch_id}
+                        value={line.batch_id || NO_BATCH}
                         onValueChange={(v) => {
-                          const batch = orderableBlockBatches.find((b) => b.id === v);
-                          const size = parseBlockSizeCm(batch?.block_size_cm) as BlockSizeCm | null;
-                          const item = size
-                            ? inventoryItems.find(
-                                (i) =>
-                                  i.sku === finishedGoodsSku(size) && i.factory_id === FACTORY_IDS.block
-                              )
+                          const batchId = v === NO_BATCH ? "" : v;
+                          const batch = batchId
+                            ? orderableBlockBatches.find((b) => b.id === batchId)
                             : undefined;
+                          const item = blockItemForSize(
+                            batch?.block_size_cm ? String(batch.block_size_cm) : line.block_size_cm
+                          );
                           if (!item) toast.error(missingFgSkuMessage(line.block_size_cm));
                           updateLine(line.key, {
-                            batch_id: v,
+                            batch_id: batchId,
                             item_id: item?.id ?? "",
                           });
                         }}
                         disabled={!line.block_size_cm}
                       >
                         <SelectTrigger>
-                          <SelectValue placeholder="Select batch" />
+                          <SelectValue placeholder="Any batch" />
                         </SelectTrigger>
                         <SelectContent>
+                          <SelectItem value={NO_BATCH}>
+                            No batch — sell from general stock
+                          </SelectItem>
                           {batchesForSize(line.block_size_cm).length === 0 ? (
                             <p className="px-2 py-1.5 text-xs text-muted-foreground">
                               No batches with stock left for this size
@@ -1447,6 +1477,16 @@ export default function OrdersPage() {
                       </Select>
                     </div>
                   </div>
+                  {!line.batch_id &&
+                    (() => {
+                      const item = inventoryItems.find((i) => i.id === line.item_id);
+                      return item ? (
+                        <p className="text-[10px] text-muted-foreground">
+                          {getAvailableQuantity(item)} pieces available in stock · allocated to
+                          batches oldest-first
+                        </p>
+                      ) : null;
+                    })()}
                   {line.batch_id && (
                     <p className="text-[10px] text-muted-foreground">
                       {batchAvailable(line.batch_id)} pieces available in this batch

@@ -137,6 +137,53 @@ export async function allocateSaleToBatches(
   // no batch record) is intentionally left unallocated.
 }
 
+/**
+ * Undo part of a sale's batch provenance when a picked line's quantity is lowered: shrink (or
+ * drop) this line's allocations, newest first, by up to `quantity`. Allocations written before
+ * order_item_id was tracked are matched by order + SKU instead.
+ */
+export async function releaseSaleAllocations(
+  supabase: ServiceClient,
+  input: { orderId: string; orderItemId: string; itemId: string; quantity: number }
+): Promise<void> {
+  let remaining = input.quantity;
+  if (remaining <= 0) return;
+
+  const { data: byLine } = await supabase
+    .from("batch_sale_allocations")
+    .select("id, quantity")
+    .eq("order_id", input.orderId)
+    .eq("order_item_id", input.orderItemId)
+    .order("created_at", { ascending: false });
+
+  let rows = byLine ?? [];
+  if (rows.length === 0) {
+    const { data: legacy } = await supabase
+      .from("batch_sale_allocations")
+      .select("id, quantity")
+      .eq("order_id", input.orderId)
+      .eq("item_id", input.itemId)
+      .is("order_item_id", null)
+      .order("created_at", { ascending: false });
+    rows = legacy ?? [];
+  }
+
+  for (const row of rows) {
+    if (remaining <= 0) break;
+    const qty = Number(row.quantity ?? 0);
+    const take = Math.min(qty, remaining);
+    const { error } =
+      take >= qty
+        ? await supabase.from("batch_sale_allocations").delete().eq("id", row.id)
+        : await supabase
+            .from("batch_sale_allocations")
+            .update({ quantity: qty - take })
+            .eq("id", row.id);
+    if (error) throw new Error(error.message);
+    remaining -= take;
+  }
+}
+
 export type BatchSaleSummary = {
   totalSold: number;
   allocations: Array<{

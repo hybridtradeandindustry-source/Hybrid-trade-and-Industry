@@ -49,13 +49,17 @@ export function orderCreditAmount(order: {
   return Math.max(0, Number(order.total_amount) - effectivePaid);
 }
 
+/**
+ * Withholding is levied on the taxable amount BEFORE VAT (subtotal after discount), never on
+ * the VAT-inclusive total: 100,000 + 15% VAT = 115,000; 3% withholding = 3,000 → 112,000 due.
+ */
 export function computeWithholdingAmount(
-  totalAmount: number,
+  amountBeforeVat: number,
   ratePercent: number | null | undefined,
   applied: boolean
 ): number {
   if (!applied || !ratePercent) return 0;
-  return Number(totalAmount) * (Number(ratePercent) / 100);
+  return Number(amountBeforeVat) * (Number(ratePercent) / 100);
 }
 
 export function computeVatAmount(

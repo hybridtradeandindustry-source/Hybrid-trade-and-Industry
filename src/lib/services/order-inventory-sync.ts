@@ -252,6 +252,112 @@ export async function fulfillOrderLineQuantity(
   line.quantity_fulfilled = fulfilled;
 }
 
+/**
+ * Before changing a picked line's quantity: an increase must be coverable by stock on hand
+ * (and by the line's batch, when it names one). A decrease always fits.
+ */
+export async function assertPickedLineIncreasePossible(
+  line: OrderItem,
+  increase: number
+): Promise<void> {
+  if (increase <= 0 || !line.item_id) return;
+  const supabase = await createServiceClient();
+  const { data: item } = await supabase
+    .from("inventory_items")
+    .select("quantity, organization_id")
+    .eq("id", line.item_id)
+    .single();
+  if (!item) throw new Error(`Inventory item not found for "${line.description}"`);
+
+  const onHand = Number(item.quantity);
+  if (onHand < increase) {
+    throw new Error(
+      `Not enough stock to add ${increase} more "${line.description}" — only ${onHand} on hand`
+    );
+  }
+  if (line.batch_id) {
+    const { getBatchAvailableQuantity } = await import("@/lib/services/batch-sale-allocation");
+    const batchLeft = await getBatchAvailableQuantity(supabase, line.batch_id, item.organization_id);
+    if (batchLeft < increase) {
+      throw new Error(
+        `Only ${batchLeft} left in the selected batch for "${line.description}" (adding ${increase})`
+      );
+    }
+  }
+}
+
+/**
+ * Change the quantity (and price) of a line on a picked sale, moving stock and batch provenance
+ * by the difference only: more pieces → another sale movement out of stock plus a batch
+ * allocation; fewer → a sale movement back into stock and the newest allocations released.
+ * Reservations are untouched — picked stock is no longer reserved.
+ */
+export async function adjustPickedLineQuantity(
+  order: { id: string; order_number: string },
+  line: OrderItem,
+  next: { quantity: number; unit_price: number },
+  userId: string | null
+): Promise<void> {
+  const supabase = await createServiceClient();
+  const delta = next.quantity - line.quantity;
+
+  if (delta !== 0 && line.item_id) {
+    const { data: item } = await supabase
+      .from("inventory_items")
+      .select("id, sku, factory_id, organization_id")
+      .eq("id", line.item_id)
+      .single();
+    if (!item) throw new Error(`Inventory item not found for "${line.description}"`);
+
+    const { error: movementError } = await supabase.from("inventory_movements").insert({
+      organization_id: item.organization_id,
+      factory_id: item.factory_id,
+      item_id: line.item_id,
+      movement_type: "sale",
+      quantity: -delta,
+      reference_type: "orders",
+      reference_id: order.id,
+      notes:
+        delta > 0
+          ? `Sale edit on order ${order.order_number} — ${delta} more × ${line.description}`
+          : `Sale edit on order ${order.order_number} — ${-delta} × ${line.description} returned to stock`,
+      created_by: userId,
+    });
+    if (movementError) throw new Error(movementError.message);
+
+    if (delta > 0) {
+      await allocateSaleToBatches(supabase, {
+        organizationId: item.organization_id,
+        itemId: line.item_id,
+        sku: item.sku,
+        quantity: delta,
+        orderId: order.id,
+        orderItemId: line.id,
+        preferredBatchId: line.batch_id ?? null,
+      });
+    } else {
+      const { releaseSaleAllocations } = await import("@/lib/services/batch-sale-allocation");
+      await releaseSaleAllocations(supabase, {
+        orderId: order.id,
+        orderItemId: line.id,
+        itemId: line.item_id,
+        quantity: -delta,
+      });
+    }
+  }
+
+  const { error } = await supabase
+    .from("order_items")
+    .update({
+      quantity: next.quantity,
+      // A picked sale is fully handed over, so every piece on the line is fulfilled.
+      quantity_fulfilled: next.quantity,
+      unit_price: next.unit_price,
+    })
+    .eq("id", line.id);
+  if (error) throw new Error(error.message);
+}
+
 export async function fulfillOrderSale(
   order: Order,
   lines: OrderItem[],
@@ -326,6 +432,8 @@ export async function recordOrderPickup(
     await applyCustomerOrderSideEffects(order.customer_id, "ordered", "picked", {
       total_amount: Number(order.total_amount),
       amount_paid: order.amount_paid,
+      withholding_amount: Number(orderRow.withholding_amount ?? 0),
+      store_credit_applied: Number(orderRow.store_credit_applied ?? 0),
     });
 
     const { data: updated, error: updateError } = await supabase
@@ -441,7 +549,12 @@ export async function applyNewOrderPickSideEffects(
     order.customer_id,
     "ordered",
     "picked",
-    { total_amount: Number(order.total_amount), amount_paid: order.amount_paid }
+    {
+      total_amount: Number(order.total_amount),
+      amount_paid: order.amount_paid,
+      withholding_amount: order.withholding_amount,
+      store_credit_applied: order.store_credit_applied,
+    }
   );
 }
 

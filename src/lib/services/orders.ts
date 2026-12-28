@@ -2,7 +2,9 @@ import { createClient, createServiceClient } from "@/lib/supabase/server";
 import type { ApiUser } from "@/lib/api/auth-helpers";
 import { generateOrderNumber } from "@/lib/utils";
 import {
+  adjustPickedLineQuantity,
   applyNewOrderPickSideEffects,
+  assertPickedLineIncreasePossible,
   applyOrderStatusSideEffects,
   evaluateOrderRisk,
   fetchOrderItems,
@@ -13,6 +15,7 @@ import {
   FACTORY_IDS,
   computeOrderGrandTotal,
   computeWithholdingAmount,
+  orderCreditAmount,
   type InventoryItem,
   type Order,
   type OrderStatus,
@@ -210,7 +213,7 @@ export async function insertOrder(
     vat_amount = preview.vatAmount;
   }
 
-  const { totalAmount: total_amount } = computeOrderGrandTotal(
+  const { totalAmount: total_amount, subtotalAfterDiscount } = computeOrderGrandTotal(
     input.lines,
     discount_percent,
     input.vat_applied,
@@ -235,7 +238,11 @@ export async function insertOrder(
   let withholding_amount = 0;
   if (input.withholding_applied) {
     withholding_rate_percent = settings.withholding_tax_rate_percent;
-    withholding_amount = computeWithholdingAmount(total_amount, withholding_rate_percent, true);
+    withholding_amount = computeWithholdingAmount(
+      subtotalAfterDiscount,
+      withholding_rate_percent,
+      true
+    );
   }
 
   let store_credit_applied = 0;
@@ -337,7 +344,11 @@ export async function updateOrderRecord(
     amount_paid?: number;
     discount_percent?: number;
     requires_invoice?: boolean;
+    vat_applied?: boolean;
+    withholding_applied?: boolean;
     lines?: OrderLineInput[];
+    /** Picked sales only: new quantity / unit price per existing line (same product & batch). */
+    line_updates?: Array<{ id: string; quantity: number; unit_price: number }>;
   },
   user: ApiUser
 ): Promise<Order> {
@@ -346,15 +357,54 @@ export async function updateOrderRecord(
   const { data: existing, error: existingError } = await supabase
     .from("orders")
     .select(
-      "status, discount_percent, payment_method, amount_paid, bank_account_id, vat_applied, vat_rate_percent, prepaid_advance"
+      "status, order_number, customer_id, factory_id, total_amount, discount_percent, payment_method, amount_paid, bank_account_id, vat_applied, vat_rate_percent, withholding_applied, withholding_rate_percent, withholding_amount, store_credit_applied, prepaid_advance"
     )
     .eq("id", id)
     .eq("organization_id", user.organization_id)
     .single();
 
   if (existingError || !existing) throw new Error("Order not found");
-  if (existing.status !== "ordered") {
-    throw new Error("Only ordered orders can be edited");
+  if (existing.status === "cancelled") {
+    throw new Error("Cancelled sales can't be edited");
+  }
+  const isPicked = existing.status === "picked";
+
+  const service = await createServiceClient();
+  const existingLines = await fetchOrderItems(service, id);
+
+  // Once stock has left, a line's product/batch is fixed and lines can't be added or removed.
+  // On a fully picked sale, quantity and unit price stay editable through `line_updates`, which
+  // moves stock and batch provenance by the difference. A partly picked-up prepaid sale keeps
+  // its lines fully locked until it's complete.
+  const linesLocked =
+    isPicked || existingLines.some((line) => Number(line.quantity_fulfilled ?? 0) > 0);
+  if (input.lines && linesLocked) {
+    throw new Error(
+      "Items on this sale were already picked up, so products can't be added, removed or swapped — change quantity or price instead, or cancel and re-create the sale"
+    );
+  }
+  if (input.line_updates && !isPicked) {
+    throw new Error("Line quantity/price updates apply to picked sales only");
+  }
+
+  const lineUpdates = new Map<string, { quantity: number; unit_price: number }>();
+  for (const update of input.line_updates ?? []) {
+    const line = existingLines.find((l) => l.id === update.id);
+    if (!line) throw new Error("A sale line being edited no longer exists — reload and try again");
+    const quantity = Number(update.quantity);
+    const unit_price = Number(update.unit_price);
+    if (!Number.isFinite(quantity) || quantity <= 0) {
+      throw new Error(`Quantity for "${line.description}" must be greater than zero`);
+    }
+    if (!Number.isFinite(unit_price) || unit_price < 0) {
+      throw new Error(`Unit price for "${line.description}" can't be negative`);
+    }
+    if (quantity !== line.quantity || unit_price !== line.unit_price) {
+      lineUpdates.set(line.id, { quantity, unit_price });
+    }
+  }
+  if (isPicked && input.factory_id && input.factory_id !== existing.factory_id) {
+    throw new Error("A picked sale can't be moved to another factory");
   }
 
   const effectivePaymentMethod: PaymentMethod =
@@ -382,37 +432,87 @@ export async function updateOrderRecord(
       ? Math.min(100, Math.max(0, input.discount_percent))
       : Number(existing.discount_percent ?? 0);
 
-  const service = await createServiceClient();
+  // VAT / withholding: keep the rate the sale was made at; a tax switched on during an edit
+  // takes the organization's current rate.
+  const vatApplied = input.vat_applied ?? Boolean(existing.vat_applied);
+  const withholdingApplied = input.withholding_applied ?? Boolean(existing.withholding_applied);
+  const needsSettings =
+    (vatApplied && existing.vat_rate_percent == null) ||
+    (withholdingApplied && existing.withholding_rate_percent == null);
+  const settings = needsSettings
+    ? await (await import("@/lib/services/finance-settings")).getFinanceSettings(
+        user.organization_id
+      )
+    : null;
+  const vat_rate_percent = vatApplied
+    ? existing.vat_rate_percent != null
+      ? Number(existing.vat_rate_percent)
+      : (settings?.vat_rate_percent ?? null)
+    : null;
+  const withholding_rate_percent = withholdingApplied
+    ? existing.withholding_rate_percent != null
+      ? Number(existing.withholding_rate_percent)
+      : (settings?.withholding_tax_rate_percent ?? null)
+    : null;
 
-  let total_amount: number | undefined;
-  let vat_amount: number | undefined;
+  const effectiveLines = input.lines
+    ? input.lines
+    : existingLines.map((line) => lineUpdates.get(line.id) ?? {
+        quantity: line.quantity,
+        unit_price: line.unit_price,
+      });
+  const grandTotal = computeOrderGrandTotal(
+    effectiveLines,
+    discount_percent,
+    vatApplied,
+    vat_rate_percent
+  );
+  const total_amount = grandTotal.totalAmount;
+  const vat_amount = grandTotal.vatAmount;
+  const withholding_amount = computeWithholdingAmount(
+    grandTotal.subtotalAfterDiscount,
+    withholding_rate_percent,
+    withholdingApplied
+  );
+
+  const previousPaid = Number(existing.amount_paid ?? 0);
+  const amount_paid = Math.max(0, effectiveAmountPaid);
+  const store_credit_applied = Number(existing.store_credit_applied ?? 0);
+  if (amount_paid < previousPaid - 0.01) {
+    throw new Error(
+      "Amount paid can't be reduced on an existing sale — payments already recorded stay on the customer's ledger"
+    );
+  }
+  if (amount_paid + withholding_amount + store_credit_applied > total_amount + 0.01) {
+    throw new Error("Amount paid, withholding, and store credit together exceed the sale total");
+  }
+
   if (input.lines) {
     await validateBatchLineQuantities(user.organization_id, input.lines, {
       excludeOrderId: id,
       prepaidAdvance: Boolean(existing.prepaid_advance),
     });
-    const grandTotal = computeOrderGrandTotal(
-      input.lines,
-      discount_percent,
-      Boolean(existing.vat_applied),
-      existing.vat_rate_percent != null ? Number(existing.vat_rate_percent) : null
-    );
-    total_amount = grandTotal.totalAmount;
-    vat_amount = grandTotal.vatAmount;
     await replaceOrderItems(id, input.lines);
-  } else if (input.discount_percent !== undefined) {
-    const existingLines = await fetchOrderItems(service, id);
-    const grandTotal = computeOrderGrandTotal(
-      existingLines.map((line) => ({
-        quantity: line.quantity,
-        unit_price: line.unit_price,
-      })),
-      discount_percent,
-      Boolean(existing.vat_applied),
-      existing.vat_rate_percent != null ? Number(existing.vat_rate_percent) : null
-    );
-    total_amount = grandTotal.totalAmount;
-    vat_amount = grandTotal.vatAmount;
+  }
+
+  if (lineUpdates.size > 0) {
+    // Check every increase against stock first, so a shortfall on one line doesn't leave the
+    // lines before it already adjusted.
+    for (const line of existingLines) {
+      const next = lineUpdates.get(line.id);
+      if (next) await assertPickedLineIncreasePossible(line, next.quantity - line.quantity);
+    }
+    for (const line of existingLines) {
+      const next = lineUpdates.get(line.id);
+      if (next) {
+        await adjustPickedLineQuantity(
+          { id, order_number: existing.order_number as string },
+          line,
+          next,
+          user.id
+        );
+      }
+    }
   }
 
   const { data, error } = await supabase
@@ -427,11 +527,16 @@ export async function updateOrderRecord(
       input.bank_account_id !== undefined
         ? { bank_id: resolvedBank?.bank_id ?? null, bank_account_id: resolvedBank?.bank_account_id ?? null }
         : {}),
-      ...(input.amount_paid !== undefined ? { amount_paid: input.amount_paid } : {}),
+      amount_paid,
       ...(input.discount_percent !== undefined ? { discount_percent } : {}),
       ...(input.requires_invoice !== undefined ? { requires_invoice: input.requires_invoice } : {}),
-      ...(total_amount != null ? { total_amount } : {}),
-      ...(vat_amount != null ? { vat_amount } : {}),
+      total_amount,
+      vat_applied: vat_amount > 0,
+      vat_rate_percent,
+      vat_amount,
+      withholding_applied: withholding_amount > 0,
+      withholding_rate_percent,
+      withholding_amount,
     })
     .eq("id", id)
     .eq("organization_id", user.organization_id)
@@ -439,6 +544,51 @@ export async function updateOrderRecord(
     .single();
 
   if (error) throw new Error(error.message);
+
+  const customerId = (data.customer_id as string) ?? existing.customer_id;
+
+  // Extra money received during an edit is logged as a payment on the order. It never moves the
+  // balance itself — the picked-sale balance correction below already accounts for it.
+  const paidIncrease = amount_paid - previousPaid;
+  if (paidIncrease > 0.009) {
+    const { recordCustomerPayment } = await import("@/lib/services/customer-order-sync");
+    await recordCustomerPayment(
+      {
+        customer_id: customerId,
+        amount: paidIncrease,
+        payment_method: effectivePaymentMethod,
+        bank_account_id: effectiveBankAccountId ?? undefined,
+        order_id: id,
+        notes: `Payment added on edit of order ${existing.order_number}`,
+        affects_balance: false,
+      },
+      user
+    );
+  }
+
+  // A picked sale already put its unpaid portion on the customer's balance; move the balance
+  // by however much the edit changed what is still owed (and to the new customer, if changed).
+  if (isPicked) {
+    const { adjustCustomerBalance } = await import("@/lib/services/customer-order-sync");
+    const previousCredit = orderCreditAmount({
+      total_amount: Number(existing.total_amount),
+      amount_paid: previousPaid,
+      withholding_amount: Number(existing.withholding_amount ?? 0),
+      store_credit_applied,
+    });
+    const nextCredit = orderCreditAmount({
+      total_amount,
+      amount_paid,
+      withholding_amount,
+      store_credit_applied,
+    });
+    if (customerId === existing.customer_id) {
+      await adjustCustomerBalance(service, customerId, nextCredit - previousCredit);
+    } else {
+      await adjustCustomerBalance(service, existing.customer_id, -previousCredit);
+      await adjustCustomerBalance(service, customerId, nextCredit);
+    }
+  }
 
   const items = await fetchOrderItems(service, id);
   return mapOrderRow(data as Record<string, unknown>, items);
@@ -480,7 +630,12 @@ export async function transitionOrderStatus(
     order.customer_id,
     previousStatus,
     status,
-    { total_amount: Number(order.total_amount), amount_paid: order.amount_paid }
+    {
+      total_amount: Number(order.total_amount),
+      amount_paid: order.amount_paid,
+      withholding_amount: order.withholding_amount,
+      store_credit_applied: order.store_credit_applied,
+    }
   );
 
   const risk = await evaluateOrderRisk(service, order, lines, status);

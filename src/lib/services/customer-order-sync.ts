@@ -33,12 +33,21 @@ export async function adjustCustomerBalance(
   if (updateError) throw new Error(updateError.message);
 }
 
-/** On pick, unpaid portion (total − amount_paid) is added to customer balance. */
+/**
+ * On pick, the unpaid portion (total − paid − withholding − store credit) is added to the
+ * customer balance. Withholding is remitted to the tax authority by the buyer, so it is never
+ * owed back to us.
+ */
 export async function applyCustomerOrderSideEffects(
   customerId: string,
   previousStatus: OrderStatus,
   nextStatus: OrderStatus,
-  order: { total_amount: number; amount_paid?: number | null }
+  order: {
+    total_amount: number;
+    amount_paid?: number | null;
+    withholding_amount?: number | null;
+    store_credit_applied?: number | null;
+  }
 ): Promise<void> {
   const creditAmount = orderCreditAmount(order);
   if (!customerId || creditAmount <= 0) return;

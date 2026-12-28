@@ -93,6 +93,10 @@ type OrderLineFormState = {
   block_size_cm: string;
   quantity: string;
   unit_price: string;
+  /** Set when editing — the saved order_items row this line came from. */
+  order_item_id?: string;
+  /** Set when editing — the quantity saved on that row, to show what changes. */
+  saved_quantity?: number;
 };
 
 type CustomerMode = "regular" | "walking";
@@ -360,6 +364,8 @@ export default function OrdersPage() {
                     ? blockSizeForItem(line.item_id ?? "")
                     : "",
                 quantity: String(line.quantity),
+                order_item_id: line.id,
+                saved_quantity: line.quantity,
               };
             })
           : [newLine()],
@@ -392,22 +398,16 @@ export default function OrdersPage() {
     [computedSubtotal, discountPercent]
   );
 
-  const vatAmount = useMemo(() => {
-    if (editingOrder) {
-      if (!editingOrder.vat_applied) return 0;
-      return computeVatAmount(
-        subtotalAfterDiscount,
-        editingOrder.vat_rate_percent,
-        true
-      );
-    }
-    return computeVatAmount(subtotalAfterDiscount, vatRatePercent, form.vat_applied);
-  }, [
-    editingOrder,
-    subtotalAfterDiscount,
-    vatRatePercent,
-    form.vat_applied,
-  ]);
+  // An existing sale keeps the rate it was made at; a tax switched on during an edit (or on a
+  // new sale) uses the organization's current rate — the same rule the server applies.
+  const effectiveVatRate = editingOrder?.vat_rate_percent ?? vatRatePercent;
+  const effectiveWithholdingRate =
+    editingOrder?.withholding_rate_percent ?? withholdingRatePercent;
+
+  const vatAmount = useMemo(
+    () => computeVatAmount(subtotalAfterDiscount, effectiveVatRate, form.vat_applied),
+    [subtotalAfterDiscount, effectiveVatRate, form.vat_applied]
+  );
 
   const computedTotal = useMemo(
     () => subtotalAfterDiscount + vatAmount,
@@ -419,13 +419,27 @@ export default function OrdersPage() {
     [computedSubtotal, subtotalAfterDiscount]
   );
 
-  // Editing never changes withholding (it's locked in at creation), so use the order's own
-  // stored amount rather than recomputing from the current org rate/total — the org rate may
-  // have changed since, and recomputing would silently drift the remaining-balance preview.
-  const withholdingAmount = useMemo(() => {
-    if (editingOrder) return Number(editingOrder.withholding_amount ?? 0);
-    return computeWithholdingAmount(computedTotal, withholdingRatePercent, form.withholding_applied);
-  }, [editingOrder, computedTotal, withholdingRatePercent, form.withholding_applied]);
+  // Withholding is on the amount before VAT: 100,000 + 15% VAT = 115,000 − 3% of 100,000 = 112,000.
+  const withholdingAmount = useMemo(
+    () =>
+      computeWithholdingAmount(
+        subtotalAfterDiscount,
+        effectiveWithholdingRate,
+        form.withholding_applied
+      ),
+    [subtotalAfterDiscount, effectiveWithholdingRate, form.withholding_applied]
+  );
+
+  // Picked (or partly picked-up) sales already moved stock, so a line's product/batch is fixed
+  // and lines can't be added or removed. On a fully picked sale quantity and unit price stay
+  // editable — saving moves stock by the difference.
+  const linesLocked =
+    !!editingOrder &&
+    (editingOrder.status === "picked" ||
+      (editingOrder.items ?? []).some((line) => Number(line.quantity_fulfilled ?? 0) > 0));
+  const pickedLineEdit = editingOrder?.status === "picked";
+  const qtyPriceLocked = linesLocked && !pickedLineEdit;
+  const previousAmountPaid = editingOrder ? Number(editingOrder.amount_paid ?? 0) : 0;
 
   const selectedCustomerCredit = useMemo(() => {
     if (form.customer_mode !== "regular" || !form.customer_id) return null;
@@ -433,7 +447,9 @@ export default function OrdersPage() {
   }, [customers, form.customer_id, form.customer_mode]);
 
   const storeCreditAvailable = selectedCustomerCredit?.store_credit_balance ?? 0;
-  const storeCreditAppliedNumber = editingOrder ? 0 : Number(form.store_credit_applied) || 0;
+  const storeCreditAppliedNumber = editingOrder
+    ? Number(editingOrder.store_credit_applied ?? 0)
+    : Number(form.store_credit_applied) || 0;
 
   const creditPreview = useMemo(() => {
     const paid = Number(form.amount_paid) || 0;
@@ -530,7 +546,7 @@ export default function OrdersPage() {
       return null;
     })();
 
-    const overBatchLine = form.prepaid_advance
+    const overBatchLine = form.prepaid_advance || linesLocked
       ? null
       : form.lines.find(
           (line) => line.batch_id && Number(line.quantity) > batchAvailable(line.batch_id)
@@ -550,6 +566,12 @@ export default function OrdersPage() {
     const amountPaid = Number(form.amount_paid) || 0;
     if (amountPaid < 0 || amountPaid > computedTotal) {
       toast.error("Amount paid must be between 0 and the sale total");
+      return;
+    }
+    if (editingOrder && amountPaid < previousAmountPaid - 0.01) {
+      toast.error(
+        `Amount paid can't go below the ${formatCurrency(previousAmountPaid)} already recorded`
+      );
       return;
     }
 
@@ -586,28 +608,41 @@ export default function OrdersPage() {
       return;
     }
 
-    if (lineProblem) {
+    if (lineProblem && !linesLocked) {
       toast.error(lineProblem);
       return;
     }
+    if (pickedLineEdit) {
+      for (const [index, line] of form.lines.entries()) {
+        if (!line.quantity || Number(line.quantity) <= 0) {
+          toast.error(`Line ${index + 1}: enter a quantity`);
+          return;
+        }
+        if (line.unit_price === "" || Number(line.unit_price) < 0) {
+          toast.error(`Line ${index + 1}: enter a unit price`);
+          return;
+        }
+      }
+    }
 
     const lineKeys = form.lines.map((line) => `${line.item_id}:${line.batch_id || ""}`);
-    if (new Set(lineKeys).size !== lineKeys.length) {
+    if (!linesLocked && new Set(lineKeys).size !== lineKeys.length) {
       toast.error("Each SKU/batch combination can only appear once per sale");
       return;
     }
 
+    // On an edit, the store credit already spent on this sale stays applied.
     const storeCreditApplied = editingOrder ? 0 : Number(form.store_credit_applied) || 0;
     if (storeCreditApplied > (selectedCustomerCredit?.store_credit_balance ?? 0)) {
       toast.error("Store credit applied exceeds the customer's available wallet balance");
       return;
     }
-    if (amountPaid + withholdingAmount + storeCreditApplied > computedTotal + 0.01) {
+    if (amountPaid + withholdingAmount + storeCreditAppliedNumber > computedTotal + 0.01) {
       toast.error("Amount paid, withholding, and store credit together exceed the sale total");
       return;
     }
 
-    const lines = form.lines.map((line) => {
+    const lines = linesLocked ? undefined : form.lines.map((line) => {
       const selectedItem = inventoryItems.find((item) => item.id === line.item_id);
       if (!selectedItem) throw new Error("Selected inventory SKU not found");
       return {
@@ -622,17 +657,26 @@ export default function OrdersPage() {
     const sharedFields = {
       factory_id: form.factory_id,
       delivery_date: form.delivery_date || undefined,
-      amount_paid: editingOrder ? undefined : amountPaid,
+      amount_paid: amountPaid,
       discount_percent: discountPercent,
       payment_method: form.payment_method,
       bank_account_id: form.payment_method === "bank" ? form.bank_account_id || undefined : undefined,
       requires_invoice: form.requires_invoice,
       pending_pickup: editingOrder ? undefined : form.prepaid_advance || form.pending_pickup,
       prepaid_advance: editingOrder ? undefined : form.prepaid_advance,
-      vat_applied: editingOrder ? undefined : form.vat_applied,
-      withholding_applied: editingOrder ? undefined : form.withholding_applied,
+      vat_applied: form.vat_applied,
+      withholding_applied: form.withholding_applied,
       store_credit_applied: editingOrder ? undefined : storeCreditApplied || undefined,
       lines,
+      line_updates: pickedLineEdit
+        ? form.lines
+            .filter((line) => line.order_item_id)
+            .map((line) => ({
+              id: line.order_item_id as string,
+              quantity: Number(line.quantity),
+              unit_price: Number(line.unit_price),
+            }))
+        : undefined,
     };
 
     const walkingPayload = {
@@ -1060,6 +1104,12 @@ export default function OrdersPage() {
                     cell: (row) =>
                       row.delivery_date ? formatDate(row.delivery_date) : "—",
                   },
+                  {
+                    id: "actions",
+                    header: "",
+                    cell: (row) =>
+                      canManage ? <RowActions onEdit={() => openEdit(row)} /> : null,
+                  },
                 ]}
               />
             </CardContent>
@@ -1319,6 +1369,7 @@ export default function OrdersPage() {
             <Label htmlFor="order-factory">Factory</Label>
             <Select
               value={form.factory_id}
+              disabled={linesLocked}
               onValueChange={(v) => {
                 if (v === FACTORY_IDS.block) {
                   setForm((f) => ({ ...f, factory_id: v, lines: [newBlockLine()] }));
@@ -1377,11 +1428,20 @@ export default function OrdersPage() {
         <div className="space-y-3">
           <div className="flex items-center justify-between">
             <Label>Sale Lines</Label>
-            <Button type="button" variant="outline" size="sm" className="gap-1.5" onClick={addLine}>
-              <Plus className="size-3.5" />
-              Add line
-            </Button>
+            {!linesLocked && (
+              <Button type="button" variant="outline" size="sm" className="gap-1.5" onClick={addLine}>
+                <Plus className="size-3.5" />
+                Add line
+              </Button>
+            )}
           </div>
+          {linesLocked && (
+            <p className="text-[10px] text-muted-foreground">
+              {pickedLineEdit
+                ? "This sale was already picked up, so products and batches are fixed. You can change quantity and unit price — raising a quantity takes more from stock, lowering it returns pieces to stock."
+                : "Part of this sale was already picked up, so its lines are read-only until pickup is complete. Customer, discount, VAT, withholding and payment can still be edited."}
+            </p>
+          )}
 
           {form.lines.map((line, index) => (
             <div
@@ -1390,7 +1450,7 @@ export default function OrdersPage() {
             >
               <div className="flex items-center justify-between">
                 <p className="text-xs font-medium text-muted-foreground">Line {index + 1}</p>
-                {form.lines.length > 1 && (
+                {form.lines.length > 1 && !linesLocked && (
                   <Button
                     type="button"
                     variant="ghost"
@@ -1403,6 +1463,7 @@ export default function OrdersPage() {
                   </Button>
                 )}
               </div>
+              <fieldset disabled={linesLocked} className="space-y-3">
               {form.factory_id === FACTORY_IDS.block ? (
                 <>
                   <div className="grid gap-3 sm:grid-cols-2">
@@ -1525,7 +1586,8 @@ export default function OrdersPage() {
                   </Select>
                 </div>
               )}
-              <div className="grid gap-3 sm:grid-cols-2">
+              </fieldset>
+              <fieldset disabled={qtyPriceLocked} className="grid gap-3 sm:grid-cols-2">
                 <div className="space-y-2">
                   <Label>Quantity</Label>
                   <Input
@@ -1535,12 +1597,24 @@ export default function OrdersPage() {
                     max={
                       form.prepaid_advance || !line.batch_id
                         ? undefined
-                        : batchAvailable(line.batch_id)
+                        : batchAvailable(line.batch_id) +
+                          (pickedLineEdit ? (line.saved_quantity ?? 0) : 0)
                     }
                     placeholder="0"
                     value={line.quantity}
                     onChange={(e) => updateLine(line.key, { quantity: e.target.value })}
                   />
+                  {pickedLineEdit &&
+                    line.saved_quantity != null &&
+                    Number(line.quantity) > 0 &&
+                    Number(line.quantity) !== line.saved_quantity && (
+                      <p className="text-[10px] text-amber-700 dark:text-amber-400">
+                        Was {line.saved_quantity} ·{" "}
+                        {Number(line.quantity) > line.saved_quantity
+                          ? `${Number(line.quantity) - line.saved_quantity} more will be taken from stock`
+                          : `${line.saved_quantity - Number(line.quantity)} will be returned to stock`}
+                      </p>
+                    )}
                 </div>
                 <div className="space-y-2">
                   <Label>Unit Price</Label>
@@ -1553,7 +1627,7 @@ export default function OrdersPage() {
                     onChange={(e) => updateLine(line.key, { unit_price: e.target.value })}
                   />
                 </div>
-              </div>
+              </fieldset>
             </div>
           ))}
         </div>
@@ -1590,10 +1664,9 @@ export default function OrdersPage() {
               <Input
                 id="order-amount-paid"
                 type="number"
-                min="0"
+                min={editingOrder ? previousAmountPaid : 0}
                 step="0.01"
                 placeholder="0.00"
-                disabled={!!editingOrder}
                 value={form.amount_paid}
                 onChange={(e) => setForm((f) => ({ ...f, amount_paid: e.target.value }))}
               />
@@ -1642,46 +1715,30 @@ export default function OrdersPage() {
                 Invoice
               </Label>
             </div>
-            {!editingOrder && (
-              <div className="flex items-center gap-2">
-                <Checkbox
-                  id="vat-applied"
-                  checked={form.vat_applied}
-                  onCheckedChange={(checked) =>
-                    setForm((f) => ({ ...f, vat_applied: checked === true }))
-                  }
-                />
-                <Label htmlFor="vat-applied" className="cursor-pointer font-normal">
-                  Sell with VAT ({vatRatePercent}%)
-                </Label>
-              </div>
-            )}
-            {editingOrder && editingOrder.vat_applied && (
-              <Badge variant="outline" className="text-[10px]">
-                VAT applied at creation ({editingOrder.vat_rate_percent ?? 0}% ·{" "}
-                {formatCurrency(vatAmount)}) — locked, not editable
-              </Badge>
-            )}
-            {!editingOrder && (
-              <div className="flex items-center gap-2">
-                <Checkbox
-                  id="withholding-applied"
-                  checked={form.withholding_applied}
-                  onCheckedChange={(checked) =>
-                    setForm((f) => ({ ...f, withholding_applied: checked === true }))
-                  }
-                />
-                <Label htmlFor="withholding-applied" className="cursor-pointer font-normal">
-                  Withholding Tax ({withholdingRatePercent}%)
-                </Label>
-              </div>
-            )}
-            {editingOrder && editingOrder.withholding_applied && (
-              <Badge variant="outline" className="text-[10px]">
-                Withholding applied at creation ({editingOrder.withholding_rate_percent ?? 0}% ·{" "}
-                {formatCurrency(withholdingAmount)}) — locked, not editable
-              </Badge>
-            )}
+            <div className="flex items-center gap-2">
+              <Checkbox
+                id="vat-applied"
+                checked={form.vat_applied}
+                onCheckedChange={(checked) =>
+                  setForm((f) => ({ ...f, vat_applied: checked === true }))
+                }
+              />
+              <Label htmlFor="vat-applied" className="cursor-pointer font-normal">
+                Sell with VAT ({effectiveVatRate}%)
+              </Label>
+            </div>
+            <div className="flex items-center gap-2">
+              <Checkbox
+                id="withholding-applied"
+                checked={form.withholding_applied}
+                onCheckedChange={(checked) =>
+                  setForm((f) => ({ ...f, withholding_applied: checked === true }))
+                }
+              />
+              <Label htmlFor="withholding-applied" className="cursor-pointer font-normal">
+                Withholding Tax ({effectiveWithholdingRate}% of amount before VAT)
+              </Label>
+            </div>
             {!editingOrder && (
               <div className="flex items-center gap-2">
                 <Checkbox
@@ -1757,11 +1814,7 @@ export default function OrdersPage() {
               {vatAmount > 0 && (
                 <div className="flex justify-between">
                   <span className="text-muted-foreground">
-                    VAT (
-                    {editingOrder
-                      ? editingOrder.vat_rate_percent ?? 0
-                      : vatRatePercent}
-                    %)
+                    VAT ({effectiveVatRate}%)
                   </span>
                   <span>{formatCurrency(vatAmount)}</span>
                 </div>
@@ -1786,7 +1839,7 @@ export default function OrdersPage() {
               </div>
               {withholdingAmount > 0 && (
                 <div className="flex justify-between items-center text-primary">
-                  <span>Withholding ({withholdingRatePercent}%)</span>
+                  <span>Withholding ({effectiveWithholdingRate}% of pre-VAT)</span>
                   <span className="font-semibold">{formatCurrency(withholdingAmount)}</span>
                 </div>
               )}
